@@ -1,7 +1,7 @@
 essent (essential signal simulation enabled by netlist transformations) [![Build Status](https://github.com/ucsc-vama/essent/actions/workflows/scala-ci.yml/badge.svg)](https://github.com/ucsc-vama/essent/actions/workflows/scala-ci.yml)
 ================================================================================
 
-_Looking for RepCut (ASPLOS 2023), the parallelized version? Please check the [repcut branch](https://github.com/ucsc-vama/essent/tree/repcut)!_
+_Looking for RepCut (ASPLOS 2023), the parallelized version? Please check the [repcut branch](https://github.com/ucsc-vama/essent/tree/repcut) and the [partitioner](https://github.com/haoozi/RepCut-Partitioner)!_
 
 _Looking for Dedup (ASPLOS 2024)? Please check the [dedup branch](https://github.com/ucsc-vama/essent/tree/dedup)!_
 
