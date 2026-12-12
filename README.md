@@ -12,8 +12,6 @@ Without optimization, essent will generate a simulator that is a very literal tr
 RepCut
 --------------------------------------------------------------------------------
 
-If you need a standalone RepCut partitioner, follow [this repo](https://github.com/ucsc-vama/RepCut-Partitioner).
-
 This branch contains implementation of RepCut, parallel version of Essent. For more details please refer to this paper:
 
 **RepCut: Superlinear Parallel RTL Simulation with Replication-Aided Partitioning**
@@ -21,9 +19,27 @@ Haoyuan Wang and Scott Beamer
 _ASPLOS, Vancouver, BC, Canada, 2023_
 DOI: 10.1145/3582016.3582034
 
+### Partitioning dependency
+
+`--parallel` requires the standalone [RepCut-Partitioner](https://github.com/ucsc-vama/RepCut-Partitioner) tool `rcp`. Essent does not bundle the partitioner; it invokes `rcp` at generation time.
+
+Build and install it, then add it to `PATH`:
+
+```sh
+git clone https://github.com/ucsc-vama/RepCut-Partitioner
+cd RepCut-Partitioner
+git submodule update --init --recursive
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=install
+cmake --build build -j
+cmake --install build
+export PATH="$PWD/install/bin:$PATH"
+```
+
+Alternatively, set `RCP_BIN` to the `rcp` executable. If `rcp` cannot be found, essent exits with instructions.
+
 Apart from the commandline options listed in the next section, RepCut adds two extra options for parallel simulation:
 
-+ `parallel <N>` - Generates parallel simulator that uses `<N>` threads. This option is only available with `O0`
++ `parallel <N>` - Generates parallel simulator that uses `<N>` threads. This option is only available with `O0` and requires `rcp` from [RepCut-Partitioner](https://github.com/ucsc-vama/RepCut-Partitioner)
 + `prof-exec <C>` - Also generate simulator that save profile information for `<C>` cycles. The profile data will be saved as `profile_exec.dat`
 
 Running essent

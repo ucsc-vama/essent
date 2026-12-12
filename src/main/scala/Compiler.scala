@@ -809,7 +809,7 @@ class EssentEmitter(initialOpt: OptFlags, w: Writer, circuit: Circuit) extends L
     w.writeLines(0, s"#endif  // $headerGuardName")
   }
 
-  def execute_parallel(circuit: Circuit, sg: StatementGraph, tp: ThreadPartitioner, profile: Boolean): Unit = {
+  def execute_parallel(circuit: Circuit, sg: StatementGraph, tp: ExternalPartitioner, profile: Boolean): Unit = {
     val opt = initialOpt
     val topName = circuit.main
     val headerGuardName = topName.toUpperCase + "_H_"
@@ -1186,8 +1186,7 @@ class EssentCompiler(opt: OptFlags) {
         throw new Exception("Parallel simulation is only supported with O0")
 
       val sg = StatementGraph(resultState.circuit, opt.removeFlatConnects)
-      val pg = PartGraph(sg)
-      val tp = ThreadPartitioner(pg, opt)
+      val tp = ExternalPartitioner(sg, opt)
       tp.doOpt()
 
       val dutWriter = new FileWriter(new File(outputDir, s"$topName.h"))
