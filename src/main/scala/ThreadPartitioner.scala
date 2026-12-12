@@ -49,9 +49,9 @@ class PartGraph extends StatementGraph {
     // Deep copy
     outNeigh.appendAll(ArrayBuffer.fill(sg.numNodes())(ArrayBuffer[NodeID]()))
     inNeigh.appendAll(ArrayBuffer.fill(sg.numNodes())(ArrayBuffer[NodeID]()))
-    sg.nodeRange foreach { id => {
-      sg.outNeigh(id).copyToBuffer(outNeigh(id))
-      sg.inNeigh(id).copyToBuffer(inNeigh(id))
+    sg.nodeRange() foreach { id => {
+      outNeigh(id) ++= sg.outNeigh(id)
+      inNeigh(id) ++= sg.inNeigh(id)
     }}
 
     // Shallow copy (read only)
@@ -345,7 +345,8 @@ class PartGraph extends StatementGraph {
     }
 
     // Weight should be at least 1 to make KaHyPar happy
-    (pieceSinkNodes map stmtWeight).sum + 1 + (piece.map(idToStmt).collect{case e: Stop => e}.size + piece.map(idToStmt).collect{case e: Print => e}.size) / 7
+    val pieceStmts = piece.toSeq.map(idToStmt)
+    (pieceSinkNodes map stmtWeight).sum + 1 + (pieceStmts.collect{case e: Stop => e}.size + pieceStmts.collect{case e: Print => e}.size) / 7
   }
 
 
@@ -360,7 +361,7 @@ class PartGraph extends StatementGraph {
     // Add nodes
     for (elem <- trees.indices) {
       val weight = pieceWeights(elem)
-      val connectPieces = (trees(elem).map(idToPieceID) - elem).toSeq
+      val connectPieces = trees(elem).map(idToPieceID).filter(_ != elem).toSeq
       val connectPieceWeights = connectPieces.map {pid => {
         val pinCount = hePinCount(pid)
         val pieceWeight = pieceWeights(pid)
@@ -375,7 +376,7 @@ class PartGraph extends StatementGraph {
       if (elem >= trees.length) {
         // For all edges
         val edgeWeight = pieceWeights(elem)
-        val edgeNodes = idToTreeID(pieces(elem).head).to[ArrayBuffer]
+        val edgeNodes = idToTreeID(pieces(elem).head).to(ArrayBuffer)
 
         hg.addEdge(edgeNodes, edgeWeight)
       }
@@ -710,7 +711,7 @@ class ThreadPartitioner(pg: PartGraph, opt: OptFlags) extends LazyLogging {
     println("KayHyPar output:")
     println("*" * 50)
 
-    print(r.out.string)
+    print(r.out.text())
     println("*" * 50)
 
     assert(r.exitCode == 0, s"Return code is not 0, ${r.exitCode} received.")
@@ -736,7 +737,7 @@ class ThreadPartitioner(pg: PartGraph, opt: OptFlags) extends LazyLogging {
     val partResult = ArrayBuffer[Int]()
 
     val fileSource = Source.fromFile(fileName)
-    fileSource.getLines.foreach{partID => {
+    fileSource.getLines().foreach{partID => {
       partResult += partID.toInt
     }}
 

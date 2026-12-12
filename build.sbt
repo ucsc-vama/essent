@@ -4,26 +4,25 @@ version := "0.8-SNAPSHOT"
 
 name := "essent"
 
-scalaVersion := "2.12.13"
+scalaVersion := "2.13.18"
 
 scalacOptions ++= Seq("-deprecation", "-unchecked")
 
-libraryDependencies += "com.github.scopt" %% "scopt" % "3.7.1"
+libraryDependencies += "com.github.scopt" %% "scopt" % "4.1.0"
 
-libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.0" % "test"
+libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.19" % "test"
 
-libraryDependencies += "org.json4s" %% "json4s-native" % "3.6.9"
+libraryDependencies += "org.json4s" %% "json4s-native" % "4.0.7"
 
-libraryDependencies += "edu.berkeley.cs" %% "firrtl" % "1.4.3"
+libraryDependencies += "edu.berkeley.cs" %% "firrtl" % "1.6.0"
 
-libraryDependencies += "com.lihaoyi" %% "os-lib" % "0.2.7"
-
+libraryDependencies += "com.lihaoyi" %% "os-lib" % "0.9.2"
 
 // Assembly
 
-assemblyJarName in assembly := "essent.jar"
+assembly / assemblyJarName := "essent.jar"
 
-assemblyOutputPath in assembly := file("./utils/bin/essent.jar")
+assembly / assemblyOutputPath:= file("./utils/bin/essent.jar")
 
 
 // Ignore disabled .scala files
@@ -33,7 +32,7 @@ unmanagedSources / excludeFilter := HiddenFileFilter || "*disabled*.scala"
 
 // Publishing setup
 publishMavenStyle := true
-publishArtifact in Test := false
+Test / publishArtifact := false
 pomIncludeRepository := { x => false }
 
 // POM info

@@ -18,12 +18,14 @@ case class OptFlags(
     trackExts: Boolean = false,
     partStats: Boolean = false,
     partCutoff: Int = 8,
+    withVCD: Boolean = false,
+    withFST: Boolean = false,
     parallel: Int = 1,
     profile_cycles: Int = 0,
     essentLogLevel: String = "warn",
     firrtlLogLevel: String = "warn") {
   def inputFileDir() = firInputFile.getParent
-  def outputDir() = if (inputFileDir == null) "" else inputFileDir()
+  def outputDir() = if (inputFileDir() == null) "" else inputFileDir()
 }
 
 class ArgsParser {
@@ -108,15 +110,24 @@ class ArgsParser {
         partCutoff = x)
     ).text("parameter used for partitioning")
 
+    opt[Unit]("withVCD").abbr("withVCD").action( (_, c) => c.copy(
+        removeFlatConnects = false,
+        withVCD = true)
+    ).text("generate VCD waveform output (serial simulation only)")
+
+    opt[Unit]("withFST").abbr("withFST").action( (_, c) => c.copy(
+        removeFlatConnects = false,
+        withVCD = true,
+        withFST = true)
+    ).text("generate FST waveform output via vcd2fst (serial simulation only)")
+
     opt[Int]("parallel").action( (x, c) => c.copy(
-      parallel = x
-//      regUpdates = false
-    ))
+      parallel = x)
+    ).text("generate a parallel simulator with N threads (only supported with O0)")
 
     opt[Int]("prof-exec").action( (x, c) => c.copy(
-      profile_cycles = x
-      //      regUpdates = false
-    )).text("emit extra code for profiling")
+      profile_cycles = x)
+    ).text("emit extra code for profiling and save profile_exec.dat")
   }
 
   def getConfig(args: Seq[String]): Option[OptFlags] = parser.parse(args, OptFlags())

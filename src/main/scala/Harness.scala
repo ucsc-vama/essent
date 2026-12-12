@@ -4,6 +4,7 @@ import firrtl._
 import firrtl.ir._
 
 import java.io.Writer
+import scala.collection.mutable.ArrayBuffer
 
 object HarnessGenerator {
   def harnessConnections(m: Module) = {
@@ -54,12 +55,12 @@ object HarnessGenerator {
     val mapConnects = (internalNames.zipWithIndex) map {
       case (label: String, index: Int) => s"""comm->map_signal("$modName.$label", $index);"""
     }
-    (origOrderInputNames ++ reorderPorts(inputNames) map connectSignal("in_")) ++
-    (reorderPorts(outputNames) map connectSignal("out_")) ++
-    (reorderPorts(signalNames) map connectSignal("")) ++ mapConnects
+    ((origOrderInputNames ++ reorderPorts(inputNames.toSeq) map {connectSignal("in_")(_)}) ++
+    (reorderPorts(outputNames.toSeq) map {connectSignal("out_")(_)}) ++
+    (reorderPorts(signalNames.toSeq) map {connectSignal("")(_)}) ++ mapConnects).toSeq
   }
 
-  def topFile(circuitName: String, writer: Writer) = {
+  def topFile(circuitName: String, writer: Writer, vcdHeader: String = "") = {
     val baseStr = s"""|#include <iostream>
                       |
                       |#include "comm_wrapper.h"
@@ -71,6 +72,7 @@ object HarnessGenerator {
                       |  comm.init_channels();
                       |  comm.init_sim_data();
                       |  dut.connect_harness(&comm);
+                      $vcdHeader
                       |  while (!comm.done()) {
                       |    comm.tick();
                       |  }

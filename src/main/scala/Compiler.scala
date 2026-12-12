@@ -1,6 +1,7 @@
 package essent
 
 import java.io.{File, FileWriter, Writer}
+
 import essent.Emitter._
 import essent.Extract._
 import essent.ir._
@@ -10,22 +11,20 @@ import firrtl.ir._
 import firrtl.options.Dependency
 import firrtl.stage.TransformManager.TransformDependency
 import firrtl.stage.transforms
-import _root_.logger._
+
+import logger._
 
 import scala.collection.mutable
 
-class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
-  val tabs = "  "
+
+class EssentEmitter(initialOpt: OptFlags, w: Writer, circuit: Circuit) extends LazyLogging {
   val flagVarName = "PARTflags"
-  val actVarName = "ACTcounts"
-  val sigTrackName = "SIGcounts"
-  val sigActName = "SIGact"
-  val sigExtName = "SIGext"
-  var sigNameToID = Map[String,Int]()
-
-  implicit val rn = new Renamer
-
-
+  // Adapter for the parallel emitter code, which predates the IndentWriter refactor.
+  private def writeLines(indentLevel: Int, lines: String): Unit = w.writeLines(indentLevel, lines)
+  private def writeLines(indentLevel: Int, lines: Seq[String]): Unit = w.writeLines(indentLevel, lines)
+  implicit val rn: Renamer = new Renamer
+  val actTrac = new ActivityTracker(w, initialOpt)
+  val vcd: Option[Vcd] = if (initialOpt.withVCD) Some(new Vcd(circuit, initialOpt, w, rn)) else None
   // parallel function name
   def gen_tp_eval_name(pid: Int) = s"eval_tp_$pid"
   def gen_tp_wsync_name(pid: Int) = s"sync_tp_$pid"
@@ -34,19 +33,6 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
   def gen_thread_obj_name(tid: Int) = s"thread_${tid}"
   def gen_thread_eval_token_name(tid: Int) = s"thread_${tid}_eval_token"
   def gen_thread_sync_token_name(tid: Int) = s"thread_${tid}_sync_token"
-
-  // Writing To File
-  //----------------------------------------------------------------------------
-  def writeLines(indentLevel: Int, lines: String) {
-    writeLines(indentLevel, Seq(lines))
-  }
-
-  def writeLines(indentLevel: Int, lines: Seq[String]) {
-    lines foreach { s => writer write tabs*indentLevel + s + "\n" }
-  }
-
-
-
   def declareFlattenSubModule(c: Circuit, part_read: Seq[Seq[Statement]], part_write: Seq[Seq[Statement]]): Unit = {
     val topName = c.main
     val modules = c.modules.collect {case m: Module => m}
@@ -214,7 +200,7 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
 
   // Declaring Top level Module. This function is used only by parallel version
   //----------------------------------------------------------------------------
-  def declareTopModule(m: Module, c: Circuit, profile: Boolean) {
+  def declareTopModule(m: Module, c: Circuit, profile: Boolean): Unit = {
     val topName = m.name
 
     val extModules = c.modules.collect {case e: ExtModule => e}
@@ -364,9 +350,11 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
     writeLines(0, "")
     // writeLines(1, s"void connect_harness(CommWrapper<struct $modName> *comm);")
   }
+
+
   // Declaring Modules
   //----------------------------------------------------------------------------
-  def declareModule(m: Module, topName: String) {
+  def declareModule(m: Module, topName: String): Unit = {
     val registers = findInstancesOf[DefRegister](m.body)
     val memories = findInstancesOf[DefMemory](m.body)
     val registerDecs = registers flatMap {d: DefRegister => {
@@ -383,41 +371,70 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
       s"$module $instanceName;"
     }}
     val modName = m.name
-    writeLines(0, "")
-    writeLines(0, s"typedef struct $modName {")
-    writeLines(1, registerDecs)
-    writeLines(1, memDecs)
-    writeLines(1, m.ports flatMap emitPort(modName == topName))
-    writeLines(1, moduleDecs)
-    writeLines(0, "")
-
-    // Constructor
-    writeLines(1, s"$modName() {")
-    writeLines(2, initializeVals(modName == topName)(m, registers, memories))
-    writeLines(1, "}")
-
+    w.writeLines(0, "")
+    w.writeLines(0, s"typedef struct $modName {")
+    w.writeLines(1, registerDecs)
+    w.writeLines(1, memDecs)
+    w.writeLines(1, m.ports flatMap emitPort(modName == topName))
+    w.writeLines(1, moduleDecs)
+    w.writeLines(0, "")
+    w.writeLines(1, s"$modName() {")
+    w.writeLines(2, initializeVals(modName == topName)(m, registers, memories))
+    w.writeLines(1, "}")
     if (modName == topName) {
-      writeLines(0, "")
-      // writeLines(1, s"void connect_harness(CommWrapper<struct $modName> *comm);")
+      w.writeLines(0, "")
+      // w.writeLines(1, s"void connect_harness(CommWrapper<struct $modName> *comm);")
     } else {
-      writeLines(0, s"} $modName;")
+      w.writeLines(0, s"} $modName;")
     }
   }
 
-  def declareExtModule(m: ExtModule) {
+  def declareExtModule(m: ExtModule): Unit = {
     val modName = m.name
-    writeLines(0, "")
-    writeLines(0, s"typedef struct $modName {")
-    writeLines(1, m.ports flatMap emitPort(true))
-    writeLines(0, s"} $modName;")
+    w.writeLines(0, "")
+    w.writeLines(0, s"typedef struct $modName {")
+    w.writeLines(1, m.ports flatMap emitPort(true))
+    w.writeLines(0, s"} $modName;")
   }
+
+
+  // Write General-purpose Eval
+  //----------------------------------------------------------------------------
+  // TODO: move specialized CondMux emitter elsewhere?
+  def writeBodyInner(indentLevel: Int, sg: StatementGraph, opt: OptFlags,
+                     keepAvail: Set[String] = Set()): Unit = {
+    sg.stmtsOrdered() foreach { stmt => stmt match {
+      case cm: CondMux => {
+        if (rn.nameToMeta(cm.name).decType == MuxOut)
+          w.writeLines(indentLevel, s"${genCppType(cm.mux.tpe)} ${rn.emit(cm.name)};")
+        val muxCondRaw = emitExpr(cm.mux.cond)
+        val muxCond = if (muxCondRaw == "reset") s"UNLIKELY($muxCondRaw)" else muxCondRaw
+        w.writeLines(indentLevel, s"if (UNLIKELY($muxCond)) {")
+        writeBodyInner(indentLevel + 1, StatementGraph(cm.tWay), opt)
+        w.writeLines(indentLevel, "} else {")
+        writeBodyInner(indentLevel + 1, StatementGraph(cm.fWay), opt)
+        w.writeLines(indentLevel, "}")
+      }
+      case _ => {
+        w.writeLines(indentLevel, emitStmt(stmt))
+        if (opt.withVCD)  vcd.get.compSmallEval(stmt, indentLevel)
+        if (opt.trackSigs) actTrac.emitSigTracker(stmt, indentLevel)
+      }
+    }}
+  }
+
+  def checkRegResetSafety(sg: StatementGraph): Unit = {
+    val updatesWithResets = sg.allRegDefs() filter { r => emitExpr(r.reset) != "UInt<1>(0x0)" }
+    assert(updatesWithResets.isEmpty)
+  }
+
 
   def getGlobalDataName() = s"dat"
   def getThreadDataName_Reg(pid: Int) = s"tdr_$pid"
   def getThreadDataName_Mem(pid: Int) = s"tdm_$pid"
   def memNameToDeclName(mem: String) = mem.replace('.', '_')
 
-  def declareThreadMemWriteData(writes: Seq[Statement], pid: Int, rn: Renamer) {
+  def declareThreadMemWriteData(writes: Seq[Statement], pid: Int, rn: Renamer): Unit = {
 
     val decls = writes flatMap {stmt => stmt match {
       // Don't need extra space for regwrite anymore
@@ -443,37 +460,6 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
     writeLines(1, s"} ThreadData_Mem_$pid;")
 
   }
-
-
-
-  // Write General-purpose Eval
-  //----------------------------------------------------------------------------
-  // TODO: move specialized CondMux emitter elsewhere?
-  def writeBodyInner(indentLevel: Int, sg: StatementGraph, opt: OptFlags,
-                     keepAvail: Set[String] = Set()) {
-    // ng.stmtsOrdered foreach { stmt => writeLines(indentLevel, emitStmt(stmt)) }
-    if (opt.conditionalMuxes)
-      MakeCondMux(sg, rn, keepAvail)
-    val noMoreMuxOpts = opt.copy(conditionalMuxes = false)
-    sg.stmtsOrdered foreach { stmt => stmt match {
-      case cm: CondMux => {
-        if (rn.nameToMeta(cm.name).decType == MuxOut)
-          writeLines(indentLevel, s"${genCppType(cm.mux.tpe)} ${rn.emit(cm.name)};")
-        val muxCondRaw = emitExpr(cm.mux.cond)
-        val muxCond = if (muxCondRaw == "reset") s"UNLIKELY($muxCondRaw)" else muxCondRaw
-        writeLines(indentLevel, s"if (UNLIKELY($muxCond)) {")
-        writeBodyInner(indentLevel + 1, StatementGraph(cm.tWay), noMoreMuxOpts)
-        writeLines(indentLevel, "} else {")
-        writeBodyInner(indentLevel + 1, StatementGraph(cm.fWay), noMoreMuxOpts)
-        writeLines(indentLevel, "}")
-      }
-      case _ => {
-        writeLines(indentLevel, emitStmt(stmt))
-        if (opt.trackSigs) emitSigTracker(stmt, indentLevel, opt)
-      }
-    }}
-  }
-
 
 
   def writeSyncBody(indentLevel: Int, writes: Seq[Statement], pid: Int, rn: Renamer) = {
@@ -525,7 +511,7 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
 
 
   def writeBodyInner_TP(indentLevel: Int, sg: StatementGraph, opt: OptFlags, pid: Int,
-                     keepAvail: Set[String] = Set()) {
+                     keepAvail: Set[String] = Set()): Unit = {
 
     def changePrefix(st: String, from: String, to: String) = st.replace(from, to)
 
@@ -576,30 +562,8 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
 //        writeLines(indentLevel, s"// IR: ${stmt.toString}")
 //        writeLines(indentLevel, s"// Serialize: ${stmt.serialize}")
         writeLines(indentLevel, emitStmt_T(stmt)(rn))
-        if (opt.trackSigs) emitSigTracker(stmt, indentLevel, opt)
       }
     }}
-  }
-
-
-  def writeRegResetOverrides(sg: StatementGraph) {
-    val updatesWithResets = sg.allRegDefs filter { r => emitExpr(r.reset) != "UInt<1>(0x0)" }
-    assert(updatesWithResets.isEmpty)
-//    val resetGroups = updatesWithResets.groupBy(r => emitExpr(r.reset))
-//    val overridesToWrite = resetGroups.toSeq flatMap {
-//      case (resetName, regDefs) => {
-//        val body = regDefs map {
-//          r => s"$tabs${rn.emit(r.name)} = ${emitExpr(r.init)};"
-//        }
-//        Seq(s"if ($resetName) {") ++ body ++ Seq("}")
-//      }
-//    }
-//    if (overridesToWrite.nonEmpty) {
-//      writeLines(2, "if (update_registers) {")
-//      // FUTURE: will overrides need triggers if partitioned?
-//      writeLines(3, overridesToWrite)
-//      writeLines(2, "}")
-//    }
   }
 
 
@@ -623,57 +587,98 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
                           condPartWorker: MakeCondPart,
                           topName: String,
                           extIOtypes: Map[String, Type],
-                          opt: OptFlags) {
+                          opt: OptFlags): Unit = {
     // predeclare part outputs
     val outputPairs = condPartWorker.getPartOutputsToDeclare()
     val outputConsumers = condPartWorker.getPartInputMap()
-    writeLines(1, outputPairs map {case (name, tpe) => s"${genCppType(tpe)} ${rn.emit(name)};"})
+    w.writeLines(1, outputPairs map {case (name, tpe) => s"${genCppType(tpe)} ${rn.emit(name)};"})
     val extIOCacheDecs = condPartWorker.getExternalPartInputTypes(extIOtypes) map {
       case (name, tpe) => s"${genCppType(tpe)} ${rn.emit(name + condPartWorker.cacheSuffix)};"
     }
-    writeLines(1, extIOCacheDecs)
-    writeLines(1, s"std::array<bool,${condPartWorker.getNumParts()}> $flagVarName;")
+    w.writeLines(1, extIOCacheDecs)
+    w.writeLines(1, s"std::array<bool,${condPartWorker.getNumParts()}> $flagVarName;")
     // FUTURE: worry about namespace collisions with user variables
-    writeLines(1, s"bool sim_cached = false;")
-    writeLines(1, s"bool regs_set = false;")
-    writeLines(1, s"bool update_registers;")
-    writeLines(1, s"bool done_reset;")
-    writeLines(1, s"bool verbose;")
-    writeLines(0, "")
-    sg.stmtsOrdered foreach { stmt => stmt match {
+    w.writeLines(1, s"bool sim_cached = false;")
+    w.writeLines(1, s"bool regs_set = false;")
+    w.writeLines(1, s"bool update_registers;")
+    w.writeLines(1, s"bool done_reset;")
+    w.writeLines(1, s"bool verbose;")
+    w.writeLines(0, "")
+    sg.stmtsOrdered() foreach { stmt => stmt match {
       case cp: CondPart => {
-        writeLines(1, s"void ${genEvalFuncName(cp.id)}() {")
+        w.writeLines(1, s"void ${genEvalFuncName(cp.id)}() {")
         if (!cp.alwaysActive)
-          writeLines(2, s"$flagVarName[${cp.id}] = false;")
+          w.writeLines(2, s"$flagVarName[${cp.id}] = false;")
         if (opt.trackParts)
-          writeLines(2, s"$actVarName[${cp.id}]++;")
+          w.writeLines(2, s"${actTrac.actVarName}[${cp.id}]++;")
 
         val cacheOldOutputs = cp.outputsToDeclare.toSeq map {
           case (name, tpe) => { s"${genCppType(tpe)} ${rn.emit(name + condPartWorker.cacheSuffix)} = ${rn.emit(name)};"
         }}
-        writeLines(2, cacheOldOutputs)
+        w.writeLines(2, cacheOldOutputs)
         val (regUpdates, noRegUpdates) = partitionByType[RegUpdate](cp.memberStmts)
         val keepAvail = (cp.outputsToDeclare map { _._1 }).toSet
-        writeBodyInner(2, StatementGraph(noRegUpdates), opt, keepAvail)
-        writeLines(2, genAllTriggers(cp.outputsToDeclare.keys.toSeq, outputConsumers, condPartWorker.cacheSuffix))
+        val bodySG = StatementGraph(noRegUpdates)
+        if (opt.conditionalMuxes)
+          MakeCondMux(bodySG, rn, keepAvail)
+        writeBodyInner(2, bodySG, opt, keepAvail)
+        w.writeLines(2, genAllTriggers(cp.outputsToDeclare.keys.toSeq, outputConsumers, condPartWorker.cacheSuffix))
         val regUpdateNamesInPart = regUpdates flatMap findResultName
-        writeLines(2, genAllTriggers(regUpdateNamesInPart, outputConsumers, "$next"))
+        w.writeLines(2, genAllTriggers(regUpdateNamesInPart, outputConsumers, "$next"))
         // triggers for MemWrites
         val memWritesInPart = cp.memberStmts collect { case mw: MemWrite => mw }
         val memWriteTriggers = memWritesInPart flatMap { mw => {
           val condition = s"${emitExprWrap(mw.wrEn)} && ${emitExprWrap(mw.wrMask)}"
           genDepPartTriggers(outputConsumers.getOrElse(mw.memName, Seq()), condition)
         }}
-        writeLines(2, memWriteTriggers)
-        writeLines(2, regUpdates flatMap emitStmt)
-        writeLines(1, "}")
+        w.writeLines(2, memWriteTriggers)
+        w.writeLines(2, regUpdates flatMap emitStmt)
+
+        w.writeLines(1, "}")
       }
       case _ => throw new Exception(s"Statement at top-level is not a CondPart (${stmt.serialize})")
     }}
-    writeLines(0, "")
+    w.writeLines(0, "")
   }
 
-  def writeZoningBody(sg: StatementGraph, condPartWorker: MakeCondPart, opt: OptFlags) {
+  def writeZoningBody(sg: StatementGraph, condPartWorker: MakeCondPart, opt: OptFlags): Unit = {
+    w.writeLines(2, "if (reset || !done_reset) {")
+    w.writeLines(3, "sim_cached = false;")
+    w.writeLines(3, "regs_set = false;")
+    w.writeLines(2, "}")
+    w.writeLines(2, "if (!sim_cached) {")
+    w.writeLines(3, s"$flagVarName.fill(true);")
+    w.writeLines(2, "}")
+    w.writeLines(2, "sim_cached = regs_set;")
+    w.writeLines(2, "this->update_registers = update_registers;")
+    w.writeLines(2, "this->done_reset = done_reset;")
+    w.writeLines(2, "this->verbose = verbose;")
+    val outputConsumers = condPartWorker.getPartInputMap()
+    val externalPartInputNames = condPartWorker.getExternalPartInputNames()
+    // do activity detection on other inputs (external IOs and resets)
+    w.writeLines(2, genAllTriggers(externalPartInputNames, outputConsumers, condPartWorker.cacheSuffix))
+    // cache old versions
+    val extIOCaches = externalPartInputNames map {
+      sigName => s"${rn.emit(sigName + condPartWorker.cacheSuffix)} = ${rn.emit(sigName)};"
+    }
+    w.writeLines(2, extIOCaches.toSeq)
+    sg.stmtsOrdered() foreach { stmt => stmt match {
+      case cp: CondPart => {
+        if (!cp.alwaysActive)
+          w.writeLines(2, s"if (UNLIKELY($flagVarName[${cp.id}])) ${genEvalFuncName(cp.id)}();")
+        else
+          w.writeLines(2, s"${genEvalFuncName(cp.id)}();")
+      }
+      case _ => w.writeLines(2, emitStmt(stmt))
+    }}
+    // w.writeLines(2,  "#ifdef ALL_ON")
+    // w.writeLines(2, s"$flagVarName.fill(true);" )
+    // w.writeLines(2,  "#endif")
+    w.writeLines(2, "regs_set = true;")
+  }
+
+
+  def writeZoningBody_TP(sg: StatementGraph, condPartWorker: MakeCondPart, opt: OptFlags, pid: Int): Unit = {
     writeLines(2, "if (reset || !done_reset) {")
     writeLines(3, "sim_cached = false;")
     writeLines(3, "regs_set = false;")
@@ -694,7 +699,7 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
       sigName => s"${rn.emit(sigName + condPartWorker.cacheSuffix)} = ${rn.emit(sigName)};"
     }
     writeLines(2, extIOCaches.toSeq)
-    sg.stmtsOrdered foreach { stmt => stmt match {
+    sg.stmtsOrdered() foreach { stmt => stmt match {
       case cp: CondPart => {
         if (!cp.alwaysActive)
           writeLines(2, s"if (UNLIKELY($flagVarName[${cp.id}])) ${genEvalFuncName(cp.id)}();")
@@ -709,171 +714,50 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
     writeLines(2, "regs_set = true;")
   }
 
-
-  def writeZoningBody_TP(sg: StatementGraph, condPartWorker: MakeCondPart, opt: OptFlags, pid: Int) {
-    writeLines(2, "if (reset || !done_reset) {")
-    writeLines(3, "sim_cached = false;")
-    writeLines(3, "regs_set = false;")
-    writeLines(2, "}")
-    writeLines(2, "if (!sim_cached) {")
-    writeLines(3, s"$flagVarName.fill(true);")
-    writeLines(2, "}")
-    writeLines(2, "sim_cached = regs_set;")
-    writeLines(2, "this->update_registers = update_registers;")
-    writeLines(2, "this->done_reset = done_reset;")
-    writeLines(2, "this->verbose = verbose;")
-    val outputConsumers = condPartWorker.getPartInputMap()
-    val externalPartInputNames = condPartWorker.getExternalPartInputNames()
-    // do activity detection on other inputs (external IOs and resets)
-    writeLines(2, genAllTriggers(externalPartInputNames, outputConsumers, condPartWorker.cacheSuffix))
-    // cache old versions
-    val extIOCaches = externalPartInputNames map {
-      sigName => s"${rn.emit(sigName + condPartWorker.cacheSuffix)} = ${rn.emit(sigName)};"
-    }
-    writeLines(2, extIOCaches.toSeq)
-    sg.stmtsOrdered foreach { stmt => stmt match {
-      case cp: CondPart => {
-        if (!cp.alwaysActive)
-          writeLines(2, s"if (UNLIKELY($flagVarName[${cp.id}])) ${genEvalFuncName(cp.id)}();")
-        else
-          writeLines(2, s"${genEvalFuncName(cp.id)}();")
-      }
-      case _ => writeLines(2, emitStmt(stmt))
-    }}
-    // writeLines(2,  "#ifdef ALL_ON")
-    // writeLines(2, s"$flagVarName.fill(true);" )
-    // writeLines(2,  "#endif")
-    writeLines(2, "regs_set = true;")
-  }
-
-
-  def declareSigTracking(sg: StatementGraph, topName: String, opt: OptFlags) {
-    val allNamesAndTypes = sg.collectValidStmts(sg.nodeRange) flatMap findStmtNameAndType
-    sigNameToID = (allNamesAndTypes map { _._1 }).zipWithIndex.toMap
-    writeLines(0, "")
-    writeLines(0, s"std::array<uint64_t,${sigNameToID.size}> $sigTrackName{};")
-    if (opt.trackExts) {
-      writeLines(0, s"std::array<bool,${sigNameToID.size}> $sigActName{};")
-      writeLines(0, s"std::array<uint64_t,${sigNameToID.size}> $sigExtName{};")
-    }
-    writeLines(0, "namespace old {")
-    writeLines(1, allNamesAndTypes map {
-      case (name, tpe) => s"${genCppType(tpe)} ${name.replace('.','$')};"
-    })
-    writeLines(0, "}")
-  }
-
-  def emitSigTracker(stmt: Statement, indentLevel: Int, opt: OptFlags) {
-    stmt match {
-      case mw: MemWrite =>
-      case _ => {
-        val resultName = findResultName(stmt)
-        resultName match {
-          case Some(name) => {
-            val cleanName = name.replace('.','$')
-            writeLines(indentLevel, s"$sigTrackName[${sigNameToID(name)}] += $name != old::$cleanName ? 1 : 0;")
-            if (opt.trackExts) {
-              writeLines(indentLevel, s"$sigActName[${sigNameToID(name)}] = $name != old::$cleanName;")
-              val depNames = findDependencesStmt(stmt).head.deps
-              val trackedDepNames = depNames filter sigNameToID.contains
-              val depTrackers = trackedDepNames map {name => s"$sigActName[${sigNameToID(name)}]"}
-              val anyDepActive = depTrackers.mkString(" || ")
-              if (anyDepActive.nonEmpty)
-                writeLines(indentLevel, s"$sigExtName[${sigNameToID(name)}] += !$sigActName[${sigNameToID(name)}] && ($anyDepActive) ? 1 : 0;")
-            }
-            writeLines(indentLevel, s"old::$cleanName = $name;")
-          }
-          case None =>
-        }
-      }
-    }
-  }
-
-  def emitJsonWriter(opt: OptFlags, numParts: Int) {
-    writeLines(0, "void writeActToJson() {")
-    writeLines(1, "std::fstream file(\"activities.json\", std::ios::out | std::ios::binary);")
-    writeLines(1, "JSON all_data;")
-    if (opt.trackSigs) {
-      writeLines(1, "JSON sig_acts;")
-      writeLines(1, s"for (int i=0; i<${sigNameToID.size}; i++) {")
-      writeLines(2, s"""sig_acts[i] = JSON({"id", i, "acts", $sigTrackName[i]});""")
-      writeLines(1, "}")
-      writeLines(1, "all_data[\"signal-activities\"] = sig_acts;")
-    }
-    if (opt.trackParts) {
-      writeLines(1, "JSON part_acts;")
-      writeLines(1, s"for (int i=0; i<$numParts; i++) {")
-      writeLines(2, s"""part_acts[i] = JSON({"id", i, "acts", $actVarName[i]});""")
-      writeLines(1, "}")
-      writeLines(1, "all_data[\"part-activities\"] = part_acts;")
-    }
-    if (opt.trackExts) {
-      writeLines(1, "JSON sig_exts;")
-      writeLines(1, s"for (int i=0; i<${sigNameToID.size}; i++) {")
-      writeLines(2, s"""sig_exts[i] = JSON({"id", i, "exts", $sigExtName[i]});""")
-      writeLines(1, "}")
-      writeLines(1, "all_data[\"sig-extinguishes\"] = sig_exts;")
-    }
-    writeLines(1, "all_data[\"cycles\"] = cycle_count;")
-    writeLines(1, "file << all_data << std::endl;")
-    writeLines(1, "file.close();")
-    writeLines(0, "}")
-  }
 
   // General Structure (and Compiler Boilerplate)
   //----------------------------------------------------------------------------
-  def execute(circuit: Circuit) {
+  def execute(circuit: Circuit): Unit = {
     val opt = initialOpt
     val topName = circuit.main
     val headerGuardName = topName.toUpperCase + "_H_"
-    writeLines(0, s"#ifndef $headerGuardName")
-    writeLines(0, s"#define $headerGuardName")
-    writeLines(0, "")
-    writeLines(0, "#ifdef __x86_64__")
-    writeLines(0, "#include <immintrin.h>")
-    writeLines(0, "#endif")
-    writeLines(0, "#include <array>")
-    writeLines(0, "#include <thread>")
-    writeLines(0, "#include <atomic>")
-    writeLines(0, "#include <cstdint>")
-    writeLines(0, "#include <cstdlib>")
-    writeLines(0, "#include <uint.h>")
-    writeLines(0, "#include <sint.h>")
-
-    writeLines(0, "#ifndef __x86_64__")
-    writeLines(0, "void _mm_pause() {};")
-    writeLines(0, "#endif")
-
-    writeLines(0, "#define UNLIKELY(condition) __builtin_expect(static_cast<bool>(condition), 0)")
-    if (opt.trackParts || opt.trackSigs) {
-      writeLines(0, "#include <fstream>")
-      writeLines(0, "#include \"../SimpleJSON/json.hpp\"")
-      writeLines(0, "using json::JSON;")
-      writeLines(0, "uint64_t cycle_count = 0;")
+    w.writeLines(0, s"#ifndef $headerGuardName")
+    w.writeLines(0, s"#define $headerGuardName")
+    w.writeLines(0, "")
+    w.writeLines(0, "#include <array>")
+    w.writeLines(0, "#include <cstdint>")
+    w.writeLines(0, "#include <cstdlib>")
+    w.writeLines(0, "#include <uint.h>")
+    w.writeLines(0, "#include <sint.h>")
+    w.writeLines(0, "#define UNLIKELY(condition) __builtin_expect(static_cast<bool>(condition), 0)")
+    if (opt.trackParts || opt.trackSigs || opt.withVCD) {
+      w.writeLines(0, "#include <fstream>")
     }
-    //    writeLines(0, "uint64_t debug_cycle_count = 0;")
+
+    if (opt.withVCD) {
+      w.writeLines(0, "uint64_t vcd_cycle_count = 0;")
+      w.writeLines(1, s"""FILE *outfile;""")
+      // TODO: size this buffer based on widest signal present in the design
+      w.writeLines(1, s"""char VCD_BUF[2000];""")
+    }
+
     val sg = StatementGraph(circuit, opt.removeFlatConnects)
-    logger.info(sg.makeStatsString)
-
-
+    logger.info(sg.makeStatsString())
     val containsAsserts = sg.containsStmtOfType[Stop]()
     val extIOMap = findExternalPorts(circuit)
-
-
-    // if (opt.trackSigs)
-    //   declareSigTracking(sg, topName, opt)
-    // if (opt.trackParts)
-    //   writeLines(1, s"std::array<uint64_t,${sg.getNumParts()}> $actVarName{};")
-    // if (opt.trackParts || opt.trackSigs)
-    //    emitJsonWriter(opt, condPartWorker.getNumParts())
-    // if (opt.partStats)
-    //   sg.dumpPartInfoToJson(opt, sigNameToID)
-    // if (opt.trackExts)
-    //   sg.dumpNodeTypeToJson(sigNameToID)
-    // sg.reachableAfter(sigNameToID)
-
-
-    rn.populateFromSG(sg, extIOMap, isParallel = false)
+    val condPartWorker = MakeCondPart(sg, rn, extIOMap)
+    rn.populateFromSG(sg, extIOMap)
+    if (opt.useCondParts) {
+      condPartWorker.doOpt(opt.partCutoff)
+    } else {
+      if (opt.regUpdates)
+        OptElideRegUpdates(sg)
+      if (opt.conditionalMuxes)
+        MakeCondMux(sg, rn, Set())
+    }
+    checkRegResetSafety(sg)
+    if (opt.trackParts || opt.trackSigs || opt.trackExts)
+      actTrac.declareTop(sg, topName, condPartWorker)
 
     circuit.modules foreach {
       case m: Module => declareModule(m, topName)
@@ -881,73 +765,51 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
     }
     val topModule = findModule(topName, circuit) match {case m: Module => m}
     if (initialOpt.writeHarness) {
-      writeLines(0, "")
-      writeLines(1, s"void connect_harness(CommWrapper<struct $topName> *comm) {")
-      writeLines(2, HarnessGenerator.harnessConnections(topModule))
-      writeLines(1, "}")
-      writeLines(0, "")
+      w.writeLines(0, "")
+      w.writeLines(1, s"void connect_harness(CommWrapper<struct $topName> *comm) {")
+      w.writeLines(2, HarnessGenerator.harnessConnections(topModule))
+      w.writeLines(1, "}")
+      w.writeLines(0, "")
     }
+    if (opt.withVCD) { vcd.get.declareOldvaluesAll(circuit) }
+    if (opt.withVCD) { vcd.get.genWaveHeader() }
     if (containsAsserts) {
-      writeLines(1, "bool assert_triggered = false;")
-      writeLines(1, "int assert_exit_code;")
-      writeLines(0, "")
+      w.writeLines(1, "bool assert_triggered = false;")
+      w.writeLines(1, "int assert_exit_code;")
+      w.writeLines(0, "")
     }
-
-    val condPartWorker = MakeCondPart(sg, rn, extIOMap)
-
-    if (opt.useCondParts) {
-      condPartWorker.doOpt(opt.partCutoff)
-    } else {
-      if (opt.regUpdates)
-        OptElideRegUpdates(sg)
-    }
-    // if (opt.trackSigs)
-    //   declareSigTracking(sg, topName, opt)
-    // if (opt.trackParts)
-    //   writeLines(1, s"std::array<uint64_t,${sg.getNumParts()}> $actVarName{};")
-    // if (opt.trackParts || opt.trackSigs)
-    //    emitJsonWriter(opt, condPartWorker.getNumParts())
-    // if (opt.partStats)
-    //   sg.dumpPartInfoToJson(opt, sigNameToID)
-    // if (opt.trackExts)
-    //   sg.dumpNodeTypeToJson(sigNameToID)
-    // sg.reachableAfter(sigNameToID)
-
     if (opt.useCondParts)
       writeZoningPredecs(sg, condPartWorker, circuit.main, extIOMap, opt)
-    writeLines(1, s"void eval(bool update_registers, bool verbose, bool done_reset) {")
+    w.writeLines(1, s"void eval(bool update_registers, bool verbose, bool done_reset) {")
+    if (opt.withVCD) { vcd.get.initializeOldValues(circuit) }
     if (opt.trackParts || opt.trackSigs)
-      writeLines(2, "cycle_count++;")
+      w.writeLines(2, "act_cycle_count++;")
     if (opt.useCondParts)
       writeZoningBody(sg, condPartWorker, opt)
     else
       writeBodyInner(2, sg, opt)
+    if (opt.withVCD) { vcd.get.compareOldValues(circuit) }
     if (containsAsserts) {
-      writeLines(2, "if (done_reset && update_registers && assert_triggered) exit(assert_exit_code);")
-      writeLines(2, "if (!done_reset) assert_triggered = false;")
+      w.writeLines(2, "if (done_reset && update_registers && assert_triggered) exit(assert_exit_code);")
+      w.writeLines(2, "if (!done_reset) assert_triggered = false;")
     }
-
-    writeRegResetOverrides(sg)
-
-    //      writeLines(2, "debug_cycle_count ++;")
-    //      writeLines(2, "if (debug_cycle_count % 10000 == 0) std::cout << debug_cycle_count << std::endl;")
-
-    writeLines(1, "}")
+    w.writeLines(0, "")
+    if (opt.withVCD) { vcd.get.assignOldValues(circuit) }
+    w.writeLines(2, "")
+    w.writeLines(1, "}")
     // if (opt.trackParts || opt.trackSigs) {
-    //   writeLines(1, s"~$topName() {")
-    //   writeLines(2, "writeActToJson();")
-    //   writeLines(1, "}")
+    //   w.writeLines(1, s"~$topName() {")
+    //   w.writeLines(2, "writeActToJson();")
+    //   w.writeLines(1, "}")
     // }
-
-
-    writeLines(0, s"} $topName;") //closing top module dec
-    writeLines(0, "")
-    writeLines(0, s"#endif  // $headerGuardName")
+    w.writeLines(0, "")
+    w.writeLines(0, "")
+    w.writeLines(0, s"} $topName;") //closing top module dec
+    w.writeLines(0, "")
+    w.writeLines(0, s"#endif  // $headerGuardName")
   }
 
-  // General Structure (and Compiler Boilerplate)
-  //----------------------------------------------------------------------------
-  def execute_parallel(circuit: Circuit, sg: StatementGraph, tp: ThreadPartitioner, profile: Boolean) {
+  def execute_parallel(circuit: Circuit, sg: StatementGraph, tp: ThreadPartitioner, profile: Boolean): Unit = {
     val opt = initialOpt
     val topName = circuit.main
     val headerGuardName = topName.toUpperCase + "_H_"
@@ -962,6 +824,7 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
     writeLines(0, "#include <atomic>")
     writeLines(0, "#include <cstdint>")
     writeLines(0, "#include <cstdlib>")
+    writeLines(0, "#include <cstring>")
     writeLines(0, "#include <uint.h>")
     writeLines(0, "#include <sint.h>")
 
@@ -1105,12 +968,6 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
     writeLines(0, "#endif")
 
     writeLines(0, "#define UNLIKELY(condition) __builtin_expect(static_cast<bool>(condition), 0)")
-    if (opt.trackParts || opt.trackSigs) {
-      writeLines(0, "#include <fstream>")
-      writeLines(0, "#include \"../SimpleJSON/json.hpp\"")
-      writeLines(0, "using json::JSON;")
-      writeLines(0, "uint64_t cycle_count = 0;")
-    }
 //    writeLines(0, "uint64_t debug_cycle_count = 0;")
 
     val containsAsserts = sg.containsStmtOfType[Stop]()
@@ -1125,7 +982,7 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
 
     circuit.modules foreach {
       case m: ExtModule => declareExtModule(m)
-      case _ => Unit
+      case _ => ()
     }
 
     val topModule = findModule(topName, circuit) match {case m: Module => m}
@@ -1177,8 +1034,6 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
       if (opt.useCondParts)
         writeZoningPredecs(sg, condPartWorker, circuit.main, extIOMap, opt)
       writeLines(1, s"void ${gen_tp_eval_name(pid)}(bool update_registers, bool verbose, bool done_reset) {")
-      if ((opt.trackParts || opt.trackSigs))
-        writeLines(2, "cycle_count++;")
       if (opt.useCondParts)
         writeZoningBody_TP(sg, condPartWorker, opt, pid)
       else
@@ -1188,7 +1043,7 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
         writeLines(2, s"if (!done_reset) assert_triggered = false;")
       }
 
-      writeRegResetOverrides(sg)
+      checkRegResetSafety(sg)
       writeLines(1, "}")
 
       writeLines(1, "")
@@ -1206,10 +1061,6 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
 
 
     writeLines(1, s"void eval(bool update_registers, bool verbose, bool done_reset) {")
-    if ((opt.trackParts || opt.trackSigs)) {
-      writeLines(2, "cycle_count++;")
-    }
-
     writeLines(2, "this->update_registers = update_registers;")
     writeLines(2, "this->verbose = verbose;")
     writeLines(2, "this->done_reset = done_reset;")
@@ -1277,7 +1128,19 @@ class EssentEmitter(initialOpt: OptFlags, writer: Writer) extends LazyLogging {
 
 
 class EssentCompiler(opt: OptFlags) {
+
+  // VerilogMemDelays: compiling memory latencies to combinational-read memories with delay pipelines.
+  // This pass eliminates mems with read latency = 1 (introduced by CHIRRTL smem)
+  // and thus satisfy essent.pass.FactorMemReads (memHasRightParams)
+
+  // ConvertAsserts: Convert Verification IR (with op == Formal.Assert) into conventional print statement
+
   val readyForEssent: Seq[TransformDependency] =
+    Seq(
+      Dependency(firrtl.passes.memlib.VerilogMemDelays),
+      Dependency(essent.passes.RemoveFormalNCover),
+      Dependency(firrtl.transforms.formal.ConvertAsserts)
+    ) ++
     firrtl.stage.Forms.LowFormOptimized ++
     Seq(
 //      Dependency(essent.passes.LegacyInvalidNodesForConds),
@@ -1294,45 +1157,53 @@ class EssentCompiler(opt: OptFlags) {
       Dependency(essent.passes.CheckStatistics)
     )
 
-  def compileAndEmit(circuit: Circuit) {
+  def compileAndEmit(circuit: Circuit): Unit = {
     val topName = circuit.main
     if (opt.writeHarness) {
-      val harnessFilename = new File(opt.outputDir, s"$topName-harness.cc")
+      val harnessFilename = new File(opt.outputDir(), s"$topName-harness.cc")
       val harnessWriter = new FileWriter(harnessFilename)
-      HarnessGenerator.topFile(topName, harnessWriter)
+      if (opt.withVCD) HarnessGenerator.topFile(topName, harnessWriter, " |  dut.genWaveHeader();")
+      else HarnessGenerator.topFile(topName, harnessWriter)
       harnessWriter.close()
     }
     val firrtlCompiler = new transforms.Compiler(readyForEssent)
     val resultState = firrtlCompiler.execute(CircuitState(circuit, Seq()))
     if (opt.dumpLoFirrtl) {
-      val debugWriter = new FileWriter(new File(opt.outputDir, s"$topName.lo.fir"))
+      val debugFilename = new File(opt.outputDir(), s"$topName.lo.fir")
+      val debugWriter = new FileWriter(debugFilename)
       debugWriter.write(resultState.circuit.serialize)
       debugWriter.close()
     }
 
-    if (opt.parallel > 1) {
+    val outputDir = if (opt.outputDir().nonEmpty) opt.outputDir() else System.getProperty("user.dir")
 
-      //    writeLines(0, "uint64_t debug_cycle_count = 0;")
+    if (opt.parallel > 1) {
+      if (opt.trackSigs || opt.trackParts || opt.trackExts)
+        throw new Exception("Parallel simulation does not support activity tracking")
+      if (opt.withVCD)
+        throw new Exception("Parallel simulation does not support VCD/FST waveforms")
+      if (opt.useCondParts)
+        throw new Exception("Parallel simulation is only supported with O0")
+
       val sg = StatementGraph(resultState.circuit, opt.removeFlatConnects)
-//      logger.info(sg.makeStatsString)
       val pg = PartGraph(sg)
       val tp = ThreadPartitioner(pg, opt)
       tp.doOpt()
 
-      val dutWriter = new FileWriter(new File(opt.outputDir, s"$topName.h"))
-      val emitter = new EssentEmitter(opt, dutWriter)
+      val dutWriter = new FileWriter(new File(outputDir, s"$topName.h"))
+      val emitter = new EssentEmitter(opt, dutWriter, resultState.circuit)
       emitter.execute_parallel(resultState.circuit, sg, tp, profile = false)
       dutWriter.close()
 
       if (opt.profile_cycles != 0) {
-        val dutWriter = new FileWriter(new File(opt.outputDir, s"${topName}_prof.h"))
-        val emitter = new EssentEmitter(opt, dutWriter)
-        emitter.execute_parallel(resultState.circuit, sg, tp, profile = true)
-        dutWriter.close()
+        val profWriter = new FileWriter(new File(outputDir, s"${topName}_prof.h"))
+        val profEmitter = new EssentEmitter(opt, profWriter, resultState.circuit)
+        profEmitter.execute_parallel(resultState.circuit, sg, tp, profile = true)
+        profWriter.close()
       }
     } else {
-      val dutWriter = new FileWriter(new File(opt.outputDir, s"$topName.h"))
-      val emitter = new EssentEmitter(opt, dutWriter)
+      val dutWriter = new FileWriter(new File(outputDir, s"$topName.h"))
+      val emitter = new EssentEmitter(opt, dutWriter, resultState.circuit)
       emitter.execute(resultState.circuit)
       dutWriter.close()
     }
